@@ -1190,7 +1190,7 @@ static void audioThread(void *arg) {
         }
         svcSleepThread(4000000LL);
     }
-    ndspChnWaveClear(0); linearFree(buf); ndspExit();
+    ndspChnWaveBufClear(0); linearFree(buf); ndspExit();
 }
 
 int main(int argc, char **argv) {
