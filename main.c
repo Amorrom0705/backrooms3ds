@@ -7,6 +7,7 @@
  */
 
 #include <3ds.h>
+#pragma GCC optimize ("O3", "fast-math")
 #include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -62,9 +63,10 @@ static inline uint32_t shade(uint32_t c, float f) {
     return ((uint32_t)r << 16) | ((uint32_t)g << 8) | (uint32_t)b;
 }
 static inline uint32_t blend(uint32_t d, uint32_t s, int a) {
-    int r = (int)((((d >> 16) & 255) * (255 - a) + ((s >> 16) & 255) * a) / 255);
-    int g = (int)((((d >> 8) & 255) * (255 - a) + ((s >> 8) & 255) * a) / 255);
-    int b = (int)(((d & 255) * (255 - a) + (s & 255) * a) / 255);
+    a += a >> 7; int ia = 256 - a;
+    int r = ((((d >> 16) & 255) * ia) + (((s >> 16) & 255) * a)) >> 8;
+    int g = ((((d >> 8) & 255) * ia) + (((s >> 8) & 255) * a)) >> 8;
+    int b = (((d & 255) * ia) + ((s & 255) * a)) >> 8;
     return ((uint32_t)r << 16) | ((uint32_t)g << 8) | (uint32_t)b;
 }
 
@@ -434,8 +436,17 @@ static void updateLights(float t) {
         LS[b + 1][a + 1] = s;
     }
 }
+static float fogLUT[1024];            /* exp(-d*0.075) para d = i/16 */
+static inline float fogf_(float d) { int i = (int)(d * 16.0f); if (i > 1023) i = 1023; if (i < 0) i = 0; return fogLUT[i]; }
+static float sinLUT[2048];
+static inline float fsin(float x) { return sinLUT[(int)(x * 325.94932f) & 2047]; }
+static inline float softclip(float x) { return x / (1.0f + fabsf(x)); }
+static void initLUTs(void) {
+    for (int i = 0; i < 1024; i++) fogLUT[i] = expf(-(i / 16.0f) * 0.075f);
+    for (int i = 0; i < 2048; i++) sinLUT[i] = sinf(i * TAU_F / 2048.0f);
+}
 static inline float lightAt(float x, float y) {
-    int a0 = (int)floorf((x - 2.5f) * 0.25f), b0 = (int)floorf((y - 2.5f) * 0.25f);
+    int a0 = (int)((x - 2.5f) * 0.25f + 64.0f) - 64, b0 = (int)((y - 2.5f) * 0.25f + 64.0f) - 64;
     float sum = 0;
     for (int j = 0; j < 2; j++) for (int i = 0; i < 2; i++) {
         int a = a0 + i, b = b0 + j;
@@ -591,32 +602,36 @@ static void render_world(void) {
         int isFloor = p > 0;
         float rowDist = (0.5f * RH) / (float)abs(p);
         if (rowDist > 45.0f) { for (int x = 0; x < RW; x++) dst[x] = 0x100e07; continue; }
-        float fogv = expf(-rowDist * 0.075f);
+        float fogv = fogf_(rowDist);
         float wx = px + rowDist * (dirX - plX), wy = py + rowDist * (dirY - plY);
         float sx = rowDist * 2.0f * plX / RW, sy = rowDist * 2.0f * plY / RW;
-        for (int x = 0; x < RW; x++, wx += sx, wy += sy) {
-            int cx = (int)floorf(wx), cy = (int)floorf(wy);
-            int tx = (int)((wx - cx) * TS) & 63, ty = (int)((wy - cy) * TS) & 63;
+        int u = (int)((wx + 1024.0f) * 1048576.0f), v = (int)((wy + 1024.0f) * 1048576.0f);
+        int su = (int)(sx * 1048576.0f), sv = (int)(sy * 1048576.0f);
+        float kf = (isFloor ? 1.05f : 1.1f) * fogv;
+        float Lc = lightAt(wx, wy) * kf, Ln = Lc, dL = 0;
+        for (int x = 0; x < RW; x++, u += su, v += sv) {
+            if ((x & 3) == 0) {
+                Lc = (x == 0) ? Lc : Ln;
+                Ln = lightAt(wx + (x + 4) * sx, wy + (x + 4) * sy) * kf;
+                dL = (Ln - Lc) * 0.25f;
+            }
+            float Lp = Lc + dL * (float)(x & 3);
+            int tx = (u >> 14) & 63, ty = (v >> 14) & 63;
             if (isFloor) {
-                float L = lightAt(wx, wy);
-                dst[x] = shade(T_floor[ty * TS + tx], L * fogv * 1.05f);
+                dst[x] = shade(T_floor[ty * TS + tx], Lp);
             } else {
+                int cx = (u >> 20) - 1024, cy = (v >> 20) - 1024;
                 int pan = ((cx & 3) == 2 && (cy & 3) == 2 && cx >= 0 && cy >= 0 && cx < MW && cy < MH);
                 if (pan) {
                     uint32_t tex = T_panel[ty * TS + tx];
                     if ((tex >> 24) == 0xFF) {
-                        float s = LS[(cy >> 2) + 1][(cx >> 2) + 1] * gfl;
-                        int r = (int)(120 + 135 * s), g = (int)(118 + 132 * s), b = (int)(100 + 125 * s);
-                        float f = 0.3f + 0.7f * fogv;
-                        dst[x] = shade(RGB(r, g, b), f);
+                        float sl = LS[(cy >> 2) + 1][(cx >> 2) + 1] * gfl;
+                        int r = (int)(120 + 135 * sl), g = (int)(118 + 132 * sl), b = (int)(100 + 125 * sl);
+                        dst[x] = shade(RGB(r, g, b), 0.3f + 0.7f * fogv);
                         continue;
                     }
-                    float L = lightAt(wx, wy);
-                    dst[x] = shade(tex & 0xFFFFFF, L * fogv * 1.1f);
-                } else {
-                    float L = lightAt(wx, wy);
-                    dst[x] = shade(T_ceil[ty * TS + tx], L * fogv * 1.1f);
-                }
+                    dst[x] = shade(tex & 0xFFFFFF, Lp);
+                } else dst[x] = shade(T_ceil[ty * TS + tx], Lp);
             }
         }
     }
@@ -652,7 +667,7 @@ static void render_world(void) {
         float hx = px + perp * rdx, hy = py + perp * rdy;
         if (side == 0) hx -= stx * 0.3f; else hy -= sty * 0.3f;
         float L = lightAt(hx, hy);
-        float f = L * expf(-perp * 0.075f) * (side ? 0.84f : 1.0f) * 1.05f;
+        float f = L * fogf_(perp) * (side ? 0.84f : 1.0f) * 1.05f;
         if (tile == 3) { float mn = doorOpen ? 0.95f * doorPulse : 0.5f; if (f < mn) f = mn; }
         float step = (float)TS / lineH;
         int y0 = ds < 0 ? 0 : ds, y1 = de >= RH ? RH - 1 : de;
@@ -679,7 +694,7 @@ static void render_sprites(void) {
         if (tY < 0.15f) continue;
         int scrX = (int)((RW / 2) * (1.0f + tX / tY));
         const uint32_t *tex; int tw, th; float scale, lift = 0, bright;
-        float L = lightAt(sp[i].x, sp[i].y); float fog = expf(-sqrtf(sp[i].d) * 0.075f);
+        float L = lightAt(sp[i].x, sp[i].y); float fog = fogf_(sqrtf(sp[i].d));
         if (sp[i].kind == 0) {
             tex = S_raul[((int)(raulAnim * 3.0f)) & 1]; tw = RAUL_W; th = RAUL_H; scale = 0.78f;
             bright = L * fog * 1.15f; if (bright < 0.2f) bright = 0.2f;
@@ -695,12 +710,13 @@ static void render_sprites(void) {
         float topY = bottomY - hpx;
         float wpx = hpx * (float)tw / th;
         int sX = (int)(scrX - wpx / 2), eX = (int)(scrX + wpx / 2);
+        float us = tw / wpx, vsc = th / hpx; int yy0 = (int)topY, yy1 = (int)bottomY;
+        int ya = yy0 < 0 ? 0 : yy0, yb = yy1 >= RH ? RH - 1 : yy1;
         for (int x = (sX < 0 ? 0 : sX); x <= (eX >= RW ? RW - 1 : eX); x++) {
             if (tY >= zbuf[x]) continue;
-            int u = (int)((x - sX) / wpx * tw); if (u < 0 || u >= tw) continue;
-            int yy0 = (int)topY, yy1 = (int)bottomY;
-            for (int y = (yy0 < 0 ? 0 : yy0); y <= (yy1 >= RH ? RH - 1 : yy1); y++) {
-                int v = (int)((y - topY) / hpx * th); if (v < 0 || v >= th) continue;
+            int u = (int)((x - sX) * us); if (u < 0 || u >= tw) continue;
+            for (int y = ya; y <= yb; y++) {
+                int v = (int)((y - topY) * vsc); if (v < 0 || v >= th) continue;
                 uint32_t t = tex[v * tw + u]; int a = t >> 24; if (!a) continue;
                 uint32_t c = shade(t & 0xFFFFFF, bright);
                 fb[y * RW + x] = a >= 255 ? c : blend(fb[y * RW + x], c, a);
@@ -710,15 +726,23 @@ static void render_sprites(void) {
 }
 
 static void post(void) {
-    float fz = fearS;
-    for (int i = 0; i < RW * RH; i++) {
-        uint32_t c = fb[i]; int v = vig[i];
-        int r = (c >> 16) & 255, g = (c >> 8) & 255, b = c & 255;
-        int nz = (int)(rnd32() & 15) - 8; nz = (int)(nz * (0.4f + fz * 1.2f));
-        float vv = v / 255.0f; vv = 1.0f - (1.0f - vv) * (1.0f + fz * 0.5f); if (vv < 0.1f) vv = 0.1f;
-        r = (int)(r * vv) + nz; g = (int)(g * vv * (1.0f - 0.3f * fz)) + nz; b = (int)(b * vv * (1.0f - 0.45f * fz)) + nz;
-        fb[i] = RGB(r, g, b);
+    int fz = (int)(fearS * 256.0f); if (fz > 256) fz = 256;
+    int vscale = 256 + (fz >> 1), gf = 256 - ((fz * 77) >> 8), bf = 256 - ((fz * 115) >> 8), namp = 102 + ((fz * 307) >> 8);
+    uint32_t q = rs; int n = RW * RH;
+    for (int i = 0; i < n; i++) {
+        uint32_t c = fb[i];
+        int vv = 256 - (((255 - vig[i]) * vscale) >> 8); if (vv < 26) vv = 26;
+        q ^= q << 13; q ^= q >> 17; q ^= q << 5;
+        int nz = ((((int)(q & 15)) - 8) * namp) >> 8;
+        int r = ((((c >> 16) & 255) * vv) >> 8) + nz;
+        int g = (((((c >> 8) & 255) * vv) >> 8) * gf >> 8) + nz;
+        int b = (((((c & 255) * vv) >> 8) * bf) >> 8) + nz;
+        if (r < 0) r = 0; else if (r > 255) r = 255;
+        if (g < 0) g = 0; else if (g > 255) g = 255;
+        if (b < 0) b = 0; else if (b > 255) b = 255;
+        fb[i] = ((uint32_t)r << 16) | ((uint32_t)g << 8) | (uint32_t)b;
     }
+    rs = q;
 }
 
 static void blitScaled(const uint32_t *tex, int tw, int sx0, int sy0, int sx1, int sy1,
@@ -1038,14 +1062,14 @@ static float shotSample(Shot *s, uint32_t *r) {
     float m = 0;
     switch (s->type) {
     case 1: { float d = 0.15f; if (t > d) { s->type = 0; return 0; } float e = 1 - t / d; e *= e; s->s1 += 0.12f * (nzf(r) - s->s1); m = s->s1 * e * 3.0f; break; }
-    case 2: { float d = 0.4f; if (t > d) { s->type = 0; return 0; } s->ph += TAU_F * s->a * dt; m = sinf(s->ph) * expf(-t * 13.0f); s->s1 += 0.08f * (nzf(r) - s->s1); m += s->s1 * expf(-t * 24.0f) * 1.5f; break; }
-    case 3: { float d = 1.8f; if (t > d) { s->type = 0; return 0; } s->ph += TAU_F * s->a * dt; m = (sinf(s->ph) + 0.4f * sinf(2 * s->ph)) * expf(-t * 3.0f) * 0.5f; break; }
+    case 2: { float d = 0.4f; if (t > d) { s->type = 0; return 0; } s->ph += TAU_F * s->a * dt; m = fsin(s->ph) * expf(-t * 13.0f); s->s1 += 0.08f * (nzf(r) - s->s1); m += s->s1 * expf(-t * 24.0f) * 1.5f; break; }
+    case 3: { float d = 1.8f; if (t > d) { s->type = 0; return 0; } s->ph += TAU_F * s->a * dt; m = (fsin(s->ph) + 0.4f * fsin(2 * s->ph)) * expf(-t * 3.0f) * 0.5f; break; }
     case 4: { float d = 1.9f; if (t > d) { s->type = 0; return 0; } float f = 1500.0f - t * 800.0f; if (f < 300) f = 300; s->ph += TAU_F * f * dt;
               float saw = (s->ph / TAU_F - floorf(s->ph / TAU_F)) * 2 - 1; m = (saw * 0.6f + nzf(r) * 0.5f) * (1 - t / d); break; }
     case 5: { float d = 0.14f; if (t > d) { s->type = 0; return 0; } s->ph += s->a * dt; float x = 2 * (s->ph - floorf(s->ph)) - 1;
-              float ff = 2 * sinf(PI_F * s->b / SR); s->s1 += ff * s->s2; float hi = x - s->s1 - 0.25f * s->s2; s->s2 += ff * hi;
+              float ff = 2 * fsin(PI_F * s->b / SR); s->s1 += ff * s->s2; float hi = x - s->s1 - 0.25f * s->s2; s->s2 += ff * hi;
               float env = (t < 0.012f ? t / 0.012f : 1.0f) * expf(-t * 15.0f); m = s->s2 * 0.9f * env; break; }
-    case 6: { float d = 1.0f; if (t > d) { s->type = 0; return 0; } float f = 200 + t * 900; s->ph += TAU_F * f * dt; m = sinf(s->ph) * (1 - t / d) * 0.4f; break; }
+    case 6: { float d = 1.0f; if (t > d) { s->type = 0; return 0; } float f = 200 + t * 900; s->ph += TAU_F * f * dt; m = fsin(s->ph) * (1 - t / d) * 0.4f; break; }
     }
     return m * s->amp;
 }
@@ -1078,15 +1102,15 @@ static void audio_fill(float *out, int N) {
         float hmt = AS.hum; a_humA += (hmt - a_humA) * 0.002f;
         a_hp += TAU_F * 50.0f / SR; if (a_hp > TAU_F) a_hp -= TAU_F;
         float hp = a_hp;
-        float hum = (0.5f * sinf(hp) + 0.35f * sinf(2 * hp) + 0.22f * sinf(3 * hp) + 0.10f * sinf(6 * hp)) * 0.055f * a_humA;
+        float hum = (0.5f * fsin(hp) + 0.35f * fsin(2 * hp) + 0.22f * fsin(3 * hp) + 0.10f * fsin(6 * hp)) * 0.055f * a_humA;
         a_h2 += TAU_F * 120.0f / SR; if (a_h2 > TAU_F) a_h2 -= TAU_F;
-        hum += sinf(a_h2) * 0.008f * a_humA * (0.6f + 0.4f * sinf(a_dsp * 7.0f));
+        hum += fsin(a_h2) * 0.008f * a_humA * (0.6f + 0.4f * fsin(a_dsp * 7.0f));
         a_hissLP += 0.2f * (nzf(rng) - a_hissLP); hum += a_hissLP * 0.012f * a_humA;
         a_dr1 += TAU_F * 43.0f / SR; if (a_dr1 > TAU_F) a_dr1 -= TAU_F;
         a_dr2 += TAU_F * 43.8f / SR; if (a_dr2 > TAU_F) a_dr2 -= TAU_F;
         a_dsp += 1.0f / SR; if (a_dsp > 600.0f) a_dsp -= 600.0f;
-        float drone = (sinf(a_dr1) + sinf(a_dr2)) * 0.022f * (0.7f + 0.3f * sinf(a_dsp * 0.4f));
-        drone += sinf(TAU_F * 233.0f * a_dsp) * sinf(TAU_F * 5.5f * a_dsp) * 0.018f * a_fearA;
+        float drone = (fsin(a_dr1) + fsin(a_dr2)) * 0.022f * (0.7f + 0.3f * fsin(a_dsp * 0.4f));
+        drone += fsin(TAU_F * 233.0f * a_dsp) * fsin(TAU_F * 5.5f * a_dsp) * 0.018f * a_fearA;
         float L = hum + drone, R = hum + drone;
         if (a_fearA > 0.1f) {
             a_hb += (55.0f + 95.0f * a_fearA) / 60.0f / SR;
@@ -1094,7 +1118,7 @@ static void audio_fill(float *out, int N) {
         }
         for (int k = 0; k < NSHOT; k++) if (sh[k].type) { float m = shotSample(&sh[k], rng); L += m * sh[k].gl; R += m * sh[k].gr; }
         float ms = AS.master * 0.9f;
-        out[i * 2] = tanhf(L * ms) * 0.92f; out[i * 2 + 1] = tanhf(R * ms) * 0.92f;
+        out[i * 2] = softclip(L * ms) * 0.92f; out[i * 2 + 1] = softclip(R * ms) * 0.92f;
     }
 }
 
@@ -1104,6 +1128,11 @@ static uint32_t hudmem[MAXW * MAXH], botmem[320 * 240];
 static int g_ww = 400, g_wh = 240, quality = 1, xm[400];
 static float titleT; static uint32_t baseSeed; static int gamesCount; static volatile int running = 1;
 
+static int loadQ(int def) {
+    FILE *f = fopen("sdmc:/3ds/backrooms3ds.cfg", "r"); if (!f) return def;
+    int q = fgetc(f) - '0'; fclose(f); return (q >= 1 && q <= 3) ? q : def;
+}
+static void saveQ(void) { FILE *f = fopen("sdmc:/3ds/backrooms3ds.cfg", "w"); if (f) { fputc('0' + quality, f); fclose(f); } }
 static uint32_t nextSeed(void) { return baseSeed ^ ((uint32_t)(gt * 1000.0f) * 2654435761u) ^ ((uint32_t)(++gamesCount) * 0x9e3779b9u); }
 static void setDims(int w, int h, uint32_t *b) { g_rw = w; g_rh = h; fb = b; }
 static void applyQuality(void) {
@@ -1119,18 +1148,19 @@ static void upscale(void) {
 }
 /* los framebuffers de la 3DS son BGR8 rotados: columna a columna, de abajo arriba */
 static void writeFB(u8 *dst, const uint32_t *src, int w) {
-    for (int x = 0; x < w; x++) {
-        u8 *col = dst + x * 240 * 3; const uint32_t *sp = src + x;
-        for (int y = 0; y < 240; y++) { uint32_t c = sp[y * w]; u8 *p = col + (239 - y) * 3; p[0] = (u8)c; p[1] = (u8)(c >> 8); p[2] = (u8)(c >> 16); }
-    }
+    for (int x0 = 0; x0 < w; x0 += 8) for (int y0 = 0; y0 < 240; y0 += 8)
+        for (int x = x0; x < x0 + 8; x++) {
+            u8 *col = dst + x * 240 * 3;
+            for (int y = y0; y < y0 + 8; y++) { uint32_t c = src[y * w + x]; u8 *p = col + (239 - y) * 3; p[0] = (u8)c; p[1] = (u8)(c >> 8); p[2] = (u8)(c >> 16); }
+        }
 }
 static void renderEye(float off) {
     float opx = px, opy = py;
     px += -sinf(yaw) * off; py += cosf(yaw) * off;
-    setDims(g_ww, g_wh, fbmem);
+    setDims(g_ww, g_wh, g_ww == 400 ? hudmem : fbmem);
     render_world(); render_sprites(); post();
     px = opx; py = opy;
-    upscale();
+    if (g_ww != 400) upscale();
     setDims(400, 240, hudmem);
     render_overlay();
     setDims(g_ww, g_wh, fbmem);
@@ -1160,7 +1190,7 @@ static void drawBottom(void) {
     rectA(x0, 88, x0 + 100, 96, 0x000000, 200);
     rectA(x0 + 1, 89, x0 + 1 + (int)(98 * stamina), 95, exhausted ? RGB(210, 60, 50) : RGB(235, 215, 110), 255);
     if (raulActive && fearS > 0.3f && ((int)(gt * 4)) & 1) drawText(x0, 112, "¡PELIGRO!", 2, RGB(240, 60, 50), 1);
-    snprintf(b, sizeof b, "Calidad: %d/3", 4 - quality); drawText(x0, 150, b, 1, RGB(180, 175, 140), 1);
+    snprintf(b, sizeof b, "Resol.: %dx%d", g_ww, g_wh); drawText(x0, 150, b, 1, RGB(180, 175, 140), 1);
     drawText(6, 182, "Pad: mover  L/R: correr  Tocar/C: mirar", 1, RGB(200, 195, 160), 0);
     drawText(6, 198, "Y/A: girar  X/B: arriba/abajo", 1, RGB(200, 195, 160), 0);
     drawText(6, 214, "START: pausa   SELECT: calidad", 1, RGB(200, 195, 160), 0);
@@ -1199,9 +1229,16 @@ int main(int argc, char **argv) {
     bool isNew = false; APT_CheckNew3DS(&isNew); if (isNew) osSetSpeedupEnable(true);
     int haveIr = R_SUCCEEDED(irrstInit());
     gen_wall(0); gen_wall(1); gen_wall(2); gen_door(); gen_floor(); gen_ceil(); gen_raul(0); gen_raul(1); gen_bottle();
-    quality = isNew ? 1 : 2; applyQuality();
+    initLUTs();
+    quality = loadQ(isNew ? 1 : 3);
+#ifdef HOST_TEST
+    if (getenv("HQ")) quality = atoi(getenv("HQ"));
+#endif
+    applyQuality();
     baseSeed = (uint32_t)osGetTime(); newGame(baseSeed); state = ST_TITLE;
-    Thread th = threadCreate(audioThread, NULL, 32 * 1024, 0x18, -2, false);
+    APT_SetAppCpuTimeLimit(30);
+    Thread th = threadCreate(audioThread, NULL, 32 * 1024, 0x18, 1, false);
+    if (!th) th = threadCreate(audioThread, NULL, 32 * 1024, 0x18, -2, false);
     u64 last = osGetTime(); int frame = 0; int tPrev = 0, tx0 = 0, ty0 = 0;
     while (aptMainLoop() && running) {
         hidScanInput(); u32 kd = hidKeysDown(), kh = hidKeysHeld();
@@ -1214,7 +1251,7 @@ int main(int argc, char **argv) {
         if (frame == 900) { state = ST_DEAD; deadT = 0.5f; } if (frame == 920) deadT = 3.0f;
         if (frame == 940) { state = ST_WIN; winT = 2.0f; } if (frame == 960) state = ST_PAUSE;
 #endif
-        if (kd & KEY_SELECT) { quality = quality % 3 + 1; applyQuality(); }
+        if (kd & KEY_SELECT) { quality = quality % 3 + 1; applyQuality(); saveQ(); }
         switch (state) {
         case ST_TITLE: if (kd & (KEY_START | KEY_A)) { newGame(nextSeed()); state = ST_PLAY; } break;
         case ST_PLAY: if (kd & KEY_START) { state = ST_PAUSE; inFw = inSt = inTurn = 0; kShift = 0; } break;
@@ -1250,8 +1287,9 @@ int main(int argc, char **argv) {
             rs = rs0; renderEye(0.04f * sl); writeFB(fr, hudmem, 400);
         } else { renderEye(0); writeFB(fl, hudmem, 400); memcpy(fr, fl, 400 * 240 * 3); }
         /* pantalla inferior: mapa e informacion (cada 3 fotogramas) */
-        if (frame % 3 == 0) { drawBottom(); writeFB(gfxGetFramebuffer(GFX_BOTTOM, GFX_LEFT, NULL, NULL), botmem, 320); }
+        if (frame % 6 == 0) { drawBottom(); writeFB(gfxGetFramebuffer(GFX_BOTTOM, GFX_LEFT, NULL, NULL), botmem, 320); }
         gfxFlushBuffers(); gfxSwapBuffers(); gspWaitForVBlank();
+        while ((osGetTime() - now) < 30) gspWaitForVBlank();   /* tope de 30 fps: ritmo estable */
         frame++;
     }
     running = 0; threadJoin(th, U64_MAX); threadFree(th);
